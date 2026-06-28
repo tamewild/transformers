@@ -35,16 +35,11 @@ from ...integrations import use_kernelized_func
 from ...masking_utils import create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GenericForSequenceClassification, GradientCheckpointingLayer
-from ...modeling_outputs import (
-    BaseModelOutputWithPast,
-    BaseModelOutputWithPooling,
-    CausalLMOutputWithPast,
-    ModelOutput,
-)
+from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, CausalLMOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
+from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
 from ...utils.generic import is_flash_attention_requested, maybe_autocast, merge_with_config_defaults
 from ...utils.import_utils import is_causal_conv1d_available, is_flash_linear_attention_available
 from ...utils.output_capturing import capture_outputs
@@ -1782,6 +1777,30 @@ class Qwen3_5ForSequenceClassification(GenericForSequenceClassification, Qwen3_5
     config: Qwen3_5TextConfig
 
 
+@dataclass
+class Qwen3_5MTPOutput(ModelOutput):
+    loss: torch.FloatTensor | None = None
+    loss_0: torch.FloatTensor | None = None
+    mtp_losses: list[torch.FloatTensor] | None = None
+
+
+class Qwen3_5MTPModule(nn.Module):
+    def __init__(self, config: Qwen3_5TextConfig):
+        super().__init__()
+        self.config = config
+        self.pre_fc_norm_embedding = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.pre_fc_norm_hidden = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.fc = nn.Linear(2 * config.hidden_size, config.hidden_size, bias=False)
+
+        import copy
+
+        mtp_config = copy.deepcopy(config)
+        mtp_config.layer_types = ["full_attention"]
+
+        self.layers = nn.ModuleList([Qwen3_5DecoderLayer(mtp_config, 0)])
+        self.norm = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+
 @auto_docstring(
     custom_intro="""
     Base class for Qwen3_5 causal language model (or autoregressive) outputs.
@@ -1816,11 +1835,13 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5PreTrainedModel, GenerationMixin):
     # Reference: fix gemma3 grad acc #37208
     accepts_loss_kwargs = False
     config: Qwen3_5Config
+    _keys_to_ignore_on_load_unexpected = []
 
     def __init__(self, config):
         super().__init__(config)
         self.model = Qwen3_5Model(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
+        self.mtp = Qwen3_5MTPModule(config.text_config)
 
         self.post_init()
 
@@ -2182,6 +2203,158 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5PreTrainedModel, GenerationMixin):
 
         return input_ids, model_kwargs
 
+    def forward_mtp(
+        self,
+        input_ids: torch.LongTensor = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Cache | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        labels: torch.LongTensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        pixel_values_videos: torch.FloatTensor | None = None,
+        image_grid_thw: torch.LongTensor | None = None,
+        video_grid_thw: torch.LongTensor | None = None,
+        mm_token_type_ids: torch.IntTensor | None = None,
+        num_mtp_steps: int = 1,
+        **kwargs,
+    ) -> Qwen3_5MTPOutput:
+        if labels is None:
+            raise ValueError("labels must be provided to forward_mtp during MTP training.")
+
+        # 1. Reconstruct inputs_embeds if not provided
+        if inputs_embeds is None:
+            inputs_embeds = self.get_input_embeddings()(input_ids)
+
+        if pixel_values is not None:
+            image_outputs = self.model.get_image_features(pixel_values, image_grid_thw, return_dict=True)
+            image_embeds = image_outputs.pooler_output
+            image_embeds = torch.cat(image_embeds, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
+            image_mask, _ = self.model.get_placeholder_mask(
+                input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
+            )
+            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+
+        if pixel_values_videos is not None:
+            video_outputs = self.model.get_video_features(pixel_values_videos, video_grid_thw, return_dict=True)
+            video_embeds = video_outputs.pooler_output
+            video_embeds = torch.cat(video_embeds, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
+            _, video_mask = self.model.get_placeholder_mask(
+                input_ids, inputs_embeds=inputs_embeds, video_features=video_embeds
+            )
+            inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
+
+        # 2. Run the base model to get base_hidden
+        outputs = self.model(
+            input_ids=None,
+            pixel_values=None,
+            pixel_values_videos=None,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            mm_token_type_ids=mm_token_type_ids,
+            **kwargs,
+        )
+        base_hidden = outputs[0] if isinstance(outputs, tuple) else outputs.last_hidden_state
+
+        # 3. Calculate loss_0 using base_hidden[:, :-1, :] and labels[:, 1:]
+        # Use Liger Fused Linear Cross Entropy
+        from liger_kernel.transformers.fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
+
+        loss_fn = LigerFusedLinearCrossEntropyLoss(ignore_index=-100)
+
+        shift_hidden_0 = base_hidden[:, :-1, :].contiguous()
+        shift_labels_0 = labels[:, 1:].contiguous()
+
+        shift_hidden_0_flat = shift_hidden_0.view(-1, self.config.text_config.hidden_size)
+        shift_labels_0_flat = shift_labels_0.view(-1)
+
+        loss_0 = loss_fn(self.lm_head.weight, shift_hidden_0_flat, shift_labels_0_flat)
+
+        # 4. Handle default/None position_ids expansion to 4D [4, batch_size, seq_len]
+        if position_ids is None:
+            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            seq_len = inputs_embeds.shape[1]
+            position_ids = torch.arange(seq_len, device=inputs_embeds.device) + past_seen_tokens
+            position_ids = position_ids.view(1, 1, -1).expand(4, inputs_embeds.shape[0], -1)
+        elif position_ids.ndim == 2:
+            position_ids = position_ids[None, ...].expand(4, position_ids.shape[0], -1)
+
+        # 5. Start MTP teacher forcing loop
+        h_prev = base_hidden
+        mtp_losses = []
+
+        for k in range(1, num_mtp_steps + 1):
+            # a. Shift previous hidden states
+            h_curr = h_prev[:, :-1, :].contiguous()
+            # b. Shift ground-truth embeddings
+            e_curr = inputs_embeds[:, k:, :].contiguous()
+
+            # c. Normalize both, concatenate, and pass through MTP fc layer
+            e_norm = self.mtp.pre_fc_norm_embedding(e_curr)
+            h_norm = self.mtp.pre_fc_norm_hidden(h_curr)
+            combined = torch.cat([e_norm, h_norm], dim=-1)
+            hidden_states = self.mtp.fc(combined)
+
+            # d. Safely slice position_ids and attention_mask
+            position_ids_k = position_ids[..., k:]
+            attention_mask_k = attention_mask[:, k:] if attention_mask is not None else None
+
+            if position_ids_k.ndim == 3 and position_ids_k.shape[0] == 4:
+                text_position_ids_k = position_ids_k[0]
+                rotary_position_ids_k = position_ids_k[1:]
+            else:
+                text_position_ids_k = None
+                rotary_position_ids_k = position_ids_k
+
+            # Create causal mask for the current MTP step length (S - k)
+            from ...masking_utils import create_causal_mask
+
+            causal_mask_k = create_causal_mask(
+                config=self.config.text_config,
+                inputs_embeds=hidden_states,
+                attention_mask=attention_mask_k,
+                past_key_values=None,
+                position_ids=text_position_ids_k,
+            )
+
+            # e. Compute position embeddings, run through decoder layer and final norm
+            position_embeddings_k = self.model.language_model.rotary_emb(hidden_states, rotary_position_ids_k)
+
+            hidden_states = self.mtp.layers[0](
+                hidden_states,
+                position_embeddings=position_embeddings_k,
+                attention_mask=causal_mask_k,
+                position_ids=text_position_ids_k,
+            )
+
+            hidden_states = self.mtp.norm(hidden_states)
+
+            # f. Compute loss_k
+            shift_hidden_k = hidden_states[:, :-1, :].contiguous()
+            shift_labels_k = labels[:, k + 1 :].contiguous()
+
+            shift_hidden_k_flat = shift_hidden_k.view(-1, self.config.text_config.hidden_size)
+            shift_labels_k_flat = shift_labels_k.view(-1)
+
+            loss_k = loss_fn(self.lm_head.weight, shift_hidden_k_flat, shift_labels_k_flat)
+            mtp_losses.append(loss_k)
+
+            # g. Update h_prev for the next loop
+            h_prev = hidden_states
+
+        # 6. Compute total loss as average of loss_0 and all mtp_losses
+        total_loss = (loss_0 + sum(mtp_losses)) / (1 + len(mtp_losses))
+
+        return Qwen3_5MTPOutput(
+            loss=total_loss,
+            loss_0=loss_0,
+            mtp_losses=mtp_losses,
+        )
+
 
 __all__ = [
     "Qwen3_5VisionModel",
@@ -2191,4 +2364,6 @@ __all__ = [
     "Qwen3_5ForSequenceClassification",
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5PreTrainedModel",
+    "Qwen3_5MTPOutput",
+    "Qwen3_5MTPModule",
 ]
