@@ -2274,13 +2274,8 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5PreTrainedModel, GenerationMixin):
         base_hidden = outputs[0] if isinstance(outputs, tuple) else outputs.last_hidden_state
 
         # 3. Calculate loss_0 using base_hidden[:, :-1, :] and labels[:, 1:]
-        # Use Liger Fused Linear Cross Entropy
-        from liger_kernel.transformers.fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
-
-        loss_fn = LigerFusedLinearCrossEntropyLoss(
-            ignore_index=-100,
-            reduction="none" if per_example_loss else "mean",
-        )
+        # Use Cut Cross Entropy (Apple ml-cross-entropy)
+        from cut_cross_entropy import linear_cross_entropy
 
         shift_hidden_0 = base_hidden[:, :-1, :].contiguous()
         shift_labels_0 = labels[:, 1:].contiguous()
@@ -2288,14 +2283,25 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5PreTrainedModel, GenerationMixin):
         shift_hidden_0_flat = shift_hidden_0.view(-1, self.config.text_config.hidden_size)
         shift_labels_0_flat = shift_labels_0.view(-1)
 
+        cce_impl = "torch_compile" if not shift_hidden_0_flat.is_cuda else "cce"
+        reduction = "none" if per_example_loss else "mean"
+
+        token_loss_0 = linear_cross_entropy(
+            shift_hidden_0_flat,
+            self.lm_head.weight,
+            shift_labels_0_flat,
+            ignore_index=-100,
+            reduction=reduction,
+            impl=cce_impl,
+        )
+
         if per_example_loss:
-            token_loss_0 = loss_fn(self.lm_head.weight, shift_hidden_0_flat, shift_labels_0_flat)
             mask_0 = (shift_labels_0 != -100).to(token_loss_0.dtype)
             num_valid_0 = mask_0.sum(dim=-1)
             loss_0 = (token_loss_0.view(shift_labels_0.shape) * mask_0).sum(dim=-1) / num_valid_0.clamp(min=1)
             loss_0 = loss_0 * (num_valid_0 > 0).to(loss_0.dtype)
         else:
-            loss_0 = loss_fn(self.lm_head.weight, shift_hidden_0_flat, shift_labels_0_flat)
+            loss_0 = token_loss_0
 
         # 4. Handle default/None position_ids expansion to 4D [4, batch_size, seq_len]
         if position_ids is None:
@@ -2363,14 +2369,22 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5PreTrainedModel, GenerationMixin):
             shift_hidden_k_flat = shift_hidden_k.view(-1, self.config.text_config.hidden_size)
             shift_labels_k_flat = shift_labels_k.view(-1)
 
+            token_loss_k = linear_cross_entropy(
+                shift_hidden_k_flat,
+                self.lm_head.weight,
+                shift_labels_k_flat,
+                ignore_index=-100,
+                reduction=reduction,
+                impl=cce_impl,
+            )
+
             if per_example_loss:
-                token_loss_k = loss_fn(self.lm_head.weight, shift_hidden_k_flat, shift_labels_k_flat)
                 mask_k = (shift_labels_k != -100).to(token_loss_k.dtype)
                 num_valid_k = mask_k.sum(dim=-1)
                 loss_k = (token_loss_k.view(shift_labels_k.shape) * mask_k).sum(dim=-1) / num_valid_k.clamp(min=1)
                 loss_k = loss_k * (num_valid_k > 0).to(loss_k.dtype)
             else:
-                loss_k = loss_fn(self.lm_head.weight, shift_hidden_k_flat, shift_labels_k_flat)
+                loss_k = token_loss_k
             mtp_losses.append(loss_k)
 
             # g. Update h_prev for the next loop

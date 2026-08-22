@@ -1,60 +1,5 @@
 # ruff: noqa: E402
-from unittest.mock import patch
-
 import torch
-
-
-# Setup CPU mock for liger_kernel if not installed
-import sys
-import types
-
-try:
-    import liger_kernel.transformers.fused_linear_cross_entropy
-except Exception:
-    class MockLigerFusedLinearCrossEntropyLoss(torch.nn.Module):
-        def __init__(self, ignore_index=-100, reduction="mean", **kwargs):
-            super().__init__()
-            self.ignore_index = ignore_index
-            self.reduction = reduction
-
-        def forward(self, lin_weight, _input, target, bias=None):
-            logits = torch.matmul(_input, lin_weight.t())
-            if bias is not None:
-                logits = logits + bias
-            return torch.nn.functional.cross_entropy(
-                logits.float(), target, ignore_index=self.ignore_index, reduction=self.reduction
-            )
-
-    m_flce = types.ModuleType("liger_kernel.transformers.fused_linear_cross_entropy")
-    m_flce.LigerFusedLinearCrossEntropyLoss = MockLigerFusedLinearCrossEntropyLoss
-    m_tr = types.ModuleType("liger_kernel.transformers")
-    m_tr.fused_linear_cross_entropy = m_flce
-    m_liger = types.ModuleType("liger_kernel")
-    m_liger.transformers = m_tr
-
-    sys.modules["liger_kernel"] = m_liger
-    sys.modules["liger_kernel.transformers"] = m_tr
-    sys.modules["liger_kernel.transformers.fused_linear_cross_entropy"] = m_flce
-
-# Mock LigerFusedLinearCrossEntropyLoss.forward on CPU environments
-def mock_lce_forward(self, lin_weight, _input, target, bias=None):
-    # lin_weight shape: [vocab_size, hidden_size]
-    # _input shape: [num_tokens, hidden_size]
-    # target shape: [num_tokens]
-    logits = torch.matmul(_input, lin_weight.t())
-    if bias is not None:
-        logits = logits + bias
-    return torch.nn.functional.cross_entropy(
-        logits.float(), target, ignore_index=self.ignore_index, reduction=self.reduction
-    )
-
-
-# Apply the patch before importing anything else that might import liger_kernel
-patcher = patch(
-    "liger_kernel.transformers.fused_linear_cross_entropy.LigerFusedLinearCrossEntropyLoss.forward", mock_lce_forward
-)
-patcher.start()
-
 from transformers import (
     Qwen3_5Config,
     Qwen3_5ForConditionalGeneration,
@@ -63,8 +8,7 @@ from transformers import (
 )
 
 
-def test_qwen3_5_mtp_training():
-    # 1. Define tiny config to allow CPU execution
+def create_tiny_model():
     text_config = Qwen3_5TextConfig(
         hidden_size=128,
         num_hidden_layers=2,
@@ -88,11 +32,15 @@ def test_qwen3_5_mtp_training():
         vision_config=vision_config,
     )
 
-    # 2. Instantiate Qwen 3.5 model
-    model = Qwen3_5ForConditionalGeneration(config)
+    return Qwen3_5ForConditionalGeneration(config)
+
+
+def test_qwen3_5_mtp_training_standard():
+    print("--- Testing forward_mtp (per_example_loss=False) ---")
+    torch.manual_seed(42)
+    model = create_tiny_model()
     model.train()
 
-    # 3. Create dummy inputs
     batch_size = 2
     seq_len = 16
 
@@ -100,43 +48,82 @@ def test_qwen3_5_mtp_training():
     attention_mask = torch.ones((batch_size, seq_len), dtype=torch.long)
     labels = torch.randint(10, 900, (batch_size, seq_len), dtype=torch.long)
 
-    # 4. Call forward_mtp
     num_mtp_steps = 3
     outputs = model.forward_mtp(
         input_ids=input_ids,
         attention_mask=attention_mask,
         labels=labels,
         num_mtp_steps=num_mtp_steps,
+        per_example_loss=False,
     )
 
-    # 5. Assertions on output structure
-    assert outputs.loss is not None, "Total loss is None"
-    assert outputs.loss_0 is not None, "Base loss loss_0 is None"
+    assert outputs.loss is not None and outputs.loss.ndim == 0, "Total loss is not a scalar"
+    assert outputs.loss_0 is not None and outputs.loss_0.ndim == 0, "Base loss loss_0 is not a scalar"
     assert outputs.mtp_losses is not None, "MTP losses list is None"
     assert len(outputs.mtp_losses) == num_mtp_steps, (
         f"Expected {num_mtp_steps} MTP losses, got {len(outputs.mtp_losses)}"
     )
 
-    # 6. Verify backpropagation
     # Backpropagate total loss
     outputs.loss.backward()
 
-    # Verify gradients computed for base model parameters
     base_grad = model.model.language_model.layers[0].mlp.gate_proj.weight.grad
-    assert base_grad is not None, "Base model parameter did not receive gradients"
-    assert torch.sum(torch.abs(base_grad)) > 0, "Base model parameter gradient is zero"
+    assert base_grad is not None and torch.sum(torch.abs(base_grad)) > 0, "Base model parameter gradient is zero"
 
-    # Verify gradients computed for MTP module parameters
     mtp_fc_grad = model.mtp.fc.weight.grad
-    assert mtp_fc_grad is not None, "MTP FC layer did not receive gradients"
-    assert torch.sum(torch.abs(mtp_fc_grad)) > 0, "MTP FC layer gradient is zero"
+    assert mtp_fc_grad is not None and torch.sum(torch.abs(mtp_fc_grad)) > 0, "MTP FC layer gradient is zero"
 
     mtp_layer_grad = model.mtp.layers[0].mlp.gate_proj.weight.grad
-    assert mtp_layer_grad is not None, "MTP Transformer layer did not receive gradients"
-    assert torch.sum(torch.abs(mtp_layer_grad)) > 0, "MTP Transformer layer gradient is zero"
+    assert mtp_layer_grad is not None and torch.sum(torch.abs(mtp_layer_grad)) > 0, "MTP Transformer layer gradient is zero"
 
-    print("Success! Test passed successfully.")
+    print("Standard MTP training test passed successfully.")
+
+
+def test_qwen3_5_mtp_training_per_example():
+    print("--- Testing forward_mtp (per_example_loss=True) ---")
+    torch.manual_seed(42)
+    model = create_tiny_model()
+    model.train()
+
+    batch_size = 2
+    seq_len = 16
+
+    input_ids = torch.randint(10, 900, (batch_size, seq_len), dtype=torch.long)
+    attention_mask = torch.ones((batch_size, seq_len), dtype=torch.long)
+    labels = torch.randint(10, 900, (batch_size, seq_len), dtype=torch.long)
+    # Mask out prompt for sample 0 and sample 1 differently
+    labels[0, :4] = -100
+    labels[1, :8] = -100
+
+    num_mtp_steps = 2
+    outputs = model.forward_mtp(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        labels=labels,
+        num_mtp_steps=num_mtp_steps,
+        per_example_loss=True,
+    )
+
+    assert outputs.loss is not None and outputs.loss.shape == (batch_size,), f"Expected shape ({batch_size},), got {outputs.loss.shape}"
+    assert outputs.loss_0 is not None and outputs.loss_0.shape == (batch_size,)
+    assert outputs.mtp_losses is not None and len(outputs.mtp_losses) == num_mtp_steps
+    for k, mtp_l in enumerate(outputs.mtp_losses):
+        assert mtp_l.shape == (batch_size,), f"MTP step {k} shape mismatch: {mtp_l.shape}"
+
+    # Backpropagate mean loss
+    total_loss = outputs.loss.mean()
+    total_loss.backward()
+
+    base_grad = model.model.language_model.layers[0].mlp.gate_proj.weight.grad
+    assert base_grad is not None and torch.sum(torch.abs(base_grad)) > 0, "Base model parameter gradient is zero"
+
+    mtp_fc_grad = model.mtp.fc.weight.grad
+    assert mtp_fc_grad is not None and torch.sum(torch.abs(mtp_fc_grad)) > 0, "MTP FC layer gradient is zero"
+
+    print("Per-example MTP training test passed successfully.")
 
 
 if __name__ == "__main__":
-    test_qwen3_5_mtp_training()
+    test_qwen3_5_mtp_training_standard()
+    test_qwen3_5_mtp_training_per_example()
+    print("\nALL QWEN 3.5 MTP TESTS PASSED!")
