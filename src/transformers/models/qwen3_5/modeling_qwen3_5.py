@@ -2217,6 +2217,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5PreTrainedModel, GenerationMixin):
         video_grid_thw: torch.LongTensor | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
         num_mtp_steps: int = 1,
+        per_example_loss: bool = False,
         **kwargs,
     ) -> Qwen3_5MTPOutput:
         if labels is None:
@@ -2276,7 +2277,10 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5PreTrainedModel, GenerationMixin):
         # Use Liger Fused Linear Cross Entropy
         from liger_kernel.transformers.fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
 
-        loss_fn = LigerFusedLinearCrossEntropyLoss(ignore_index=-100)
+        loss_fn = LigerFusedLinearCrossEntropyLoss(
+            ignore_index=-100,
+            reduction="none" if per_example_loss else "mean",
+        )
 
         shift_hidden_0 = base_hidden[:, :-1, :].contiguous()
         shift_labels_0 = labels[:, 1:].contiguous()
@@ -2284,7 +2288,14 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5PreTrainedModel, GenerationMixin):
         shift_hidden_0_flat = shift_hidden_0.view(-1, self.config.text_config.hidden_size)
         shift_labels_0_flat = shift_labels_0.view(-1)
 
-        loss_0 = loss_fn(self.lm_head.weight, shift_hidden_0_flat, shift_labels_0_flat)
+        if per_example_loss:
+            token_loss_0 = loss_fn(self.lm_head.weight, shift_hidden_0_flat, shift_labels_0_flat)
+            mask_0 = (shift_labels_0 != -100).to(token_loss_0.dtype)
+            num_valid_0 = mask_0.sum(dim=-1)
+            loss_0 = (token_loss_0.view(shift_labels_0.shape) * mask_0).sum(dim=-1) / num_valid_0.clamp(min=1)
+            loss_0 = loss_0 * (num_valid_0 > 0).to(loss_0.dtype)
+        else:
+            loss_0 = loss_fn(self.lm_head.weight, shift_hidden_0_flat, shift_labels_0_flat)
 
         # 4. Handle default/None position_ids expansion to 4D [4, batch_size, seq_len]
         if position_ids is None:
@@ -2352,7 +2363,14 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5PreTrainedModel, GenerationMixin):
             shift_hidden_k_flat = shift_hidden_k.view(-1, self.config.text_config.hidden_size)
             shift_labels_k_flat = shift_labels_k.view(-1)
 
-            loss_k = loss_fn(self.lm_head.weight, shift_hidden_k_flat, shift_labels_k_flat)
+            if per_example_loss:
+                token_loss_k = loss_fn(self.lm_head.weight, shift_hidden_k_flat, shift_labels_k_flat)
+                mask_k = (shift_labels_k != -100).to(token_loss_k.dtype)
+                num_valid_k = mask_k.sum(dim=-1)
+                loss_k = (token_loss_k.view(shift_labels_k.shape) * mask_k).sum(dim=-1) / num_valid_k.clamp(min=1)
+                loss_k = loss_k * (num_valid_k > 0).to(loss_k.dtype)
+            else:
+                loss_k = loss_fn(self.lm_head.weight, shift_hidden_k_flat, shift_labels_k_flat)
             mtp_losses.append(loss_k)
 
             # g. Update h_prev for the next loop

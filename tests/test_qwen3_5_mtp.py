@@ -4,6 +4,38 @@ from unittest.mock import patch
 import torch
 
 
+# Setup CPU mock for liger_kernel if not installed
+import sys
+import types
+
+try:
+    import liger_kernel.transformers.fused_linear_cross_entropy
+except Exception:
+    class MockLigerFusedLinearCrossEntropyLoss(torch.nn.Module):
+        def __init__(self, ignore_index=-100, reduction="mean", **kwargs):
+            super().__init__()
+            self.ignore_index = ignore_index
+            self.reduction = reduction
+
+        def forward(self, lin_weight, _input, target, bias=None):
+            logits = torch.matmul(_input, lin_weight.t())
+            if bias is not None:
+                logits = logits + bias
+            return torch.nn.functional.cross_entropy(
+                logits.float(), target, ignore_index=self.ignore_index, reduction=self.reduction
+            )
+
+    m_flce = types.ModuleType("liger_kernel.transformers.fused_linear_cross_entropy")
+    m_flce.LigerFusedLinearCrossEntropyLoss = MockLigerFusedLinearCrossEntropyLoss
+    m_tr = types.ModuleType("liger_kernel.transformers")
+    m_tr.fused_linear_cross_entropy = m_flce
+    m_liger = types.ModuleType("liger_kernel")
+    m_liger.transformers = m_tr
+
+    sys.modules["liger_kernel"] = m_liger
+    sys.modules["liger_kernel.transformers"] = m_tr
+    sys.modules["liger_kernel.transformers.fused_linear_cross_entropy"] = m_flce
+
 # Mock LigerFusedLinearCrossEntropyLoss.forward on CPU environments
 def mock_lce_forward(self, lin_weight, _input, target, bias=None):
     # lin_weight shape: [vocab_size, hidden_size]
