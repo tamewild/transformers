@@ -2340,8 +2340,6 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5PreTrainedModel, GenerationMixin):
                 rotary_position_ids_k = position_ids_k
 
             # Create causal mask for the current MTP step length (S - k)
-            from ...masking_utils import create_causal_mask
-
             causal_mask_k = create_causal_mask(
                 config=self.config.text_config,
                 inputs_embeds=hidden_states,
