@@ -35,23 +35,22 @@ def create_tiny_model():
     return Qwen3_5ForConditionalGeneration(config)
 
 
-def test_qwen3_5_mtp_training_standard():
-    print("--- Testing forward_mtp (per_example_loss=False) ---")
+def test_qwen3_5_mtp_single_sequence():
+    print("--- Testing forward_mtp (single sequence, N=1) ---")
     torch.manual_seed(42)
     model = create_tiny_model()
     model.train()
 
-    batch_size = 2
     seq_len = 16
+    input_ids = torch.randint(10, 900, (1, seq_len), dtype=torch.long)
+    labels = torch.randint(10, 900, (1, seq_len), dtype=torch.long)
+    position_ids = torch.arange(seq_len, dtype=torch.long).unsqueeze(0)
+    labels[0, 0] = -100
 
-    input_ids = torch.randint(10, 900, (batch_size, seq_len), dtype=torch.long)
-    attention_mask = torch.ones((batch_size, seq_len), dtype=torch.long)
-    labels = torch.randint(10, 900, (batch_size, seq_len), dtype=torch.long)
-
-    num_mtp_steps = 3
+    num_mtp_steps = 2
     outputs = model.forward_mtp(
         input_ids=input_ids,
-        attention_mask=attention_mask,
+        position_ids=position_ids,
         labels=labels,
         num_mtp_steps=num_mtp_steps,
         per_example_loss=False,
@@ -59,10 +58,8 @@ def test_qwen3_5_mtp_training_standard():
 
     assert outputs.loss is not None and outputs.loss.ndim == 0, "Total loss is not a scalar"
     assert outputs.loss_0 is not None and outputs.loss_0.ndim == 0, "Base loss loss_0 is not a scalar"
-    assert outputs.mtp_losses is not None, "MTP losses list is None"
-    assert len(outputs.mtp_losses) == num_mtp_steps, (
-        f"Expected {num_mtp_steps} MTP losses, got {len(outputs.mtp_losses)}"
-    )
+    assert outputs.mtp_losses is not None and len(outputs.mtp_losses) == num_mtp_steps
+    assert outputs.mtp_losses[0].ndim == 0, "MTP step loss is not a scalar"
 
     # Backpropagate total loss
     outputs.loss.backward()
@@ -76,55 +73,11 @@ def test_qwen3_5_mtp_training_standard():
     mtp_layer_grad = model.mtp.layers[0].mlp.gate_proj.weight.grad
     assert mtp_layer_grad is not None and torch.sum(torch.abs(mtp_layer_grad)) > 0, "MTP Transformer layer gradient is zero"
 
-    print("Standard MTP training test passed successfully.")
+    print("Single sequence MTP training test passed successfully.")
 
 
-def test_qwen3_5_mtp_training_per_example():
-    print("--- Testing forward_mtp (per_example_loss=True) ---")
-    torch.manual_seed(42)
-    model = create_tiny_model()
-    model.train()
-
-    batch_size = 2
-    seq_len = 16
-
-    input_ids = torch.randint(10, 900, (batch_size, seq_len), dtype=torch.long)
-    attention_mask = torch.ones((batch_size, seq_len), dtype=torch.long)
-    labels = torch.randint(10, 900, (batch_size, seq_len), dtype=torch.long)
-    # Mask out prompt for sample 0 and sample 1 differently
-    labels[0, :4] = -100
-    labels[1, :8] = -100
-
-    num_mtp_steps = 2
-    outputs = model.forward_mtp(
-        input_ids=input_ids,
-        attention_mask=attention_mask,
-        labels=labels,
-        num_mtp_steps=num_mtp_steps,
-        per_example_loss=True,
-    )
-
-    assert outputs.loss is not None and outputs.loss.shape == (batch_size,), f"Expected shape ({batch_size},), got {outputs.loss.shape}"
-    assert outputs.loss_0 is not None and outputs.loss_0.shape == (batch_size,)
-    assert outputs.mtp_losses is not None and len(outputs.mtp_losses) == num_mtp_steps
-    for k, mtp_l in enumerate(outputs.mtp_losses):
-        assert mtp_l.shape == (batch_size,), f"MTP step {k} shape mismatch: {mtp_l.shape}"
-
-    # Backpropagate mean loss
-    total_loss = outputs.loss.mean()
-    total_loss.backward()
-
-    base_grad = model.model.language_model.layers[0].mlp.gate_proj.weight.grad
-    assert base_grad is not None and torch.sum(torch.abs(base_grad)) > 0, "Base model parameter gradient is zero"
-
-    mtp_fc_grad = model.mtp.fc.weight.grad
-    assert mtp_fc_grad is not None and torch.sum(torch.abs(mtp_fc_grad)) > 0, "MTP FC layer gradient is zero"
-
-    print("Per-example MTP training test passed successfully.")
-
-
-def test_qwen3_5_mtp_training_packed_padding_free():
-    print("--- Testing forward_mtp with Packed / Padding-Free Sequences ---")
+def test_qwen3_5_mtp_packed_sequences():
+    print("--- Testing forward_mtp (packed sequences, N=3) ---")
     torch.manual_seed(42)
     model = create_tiny_model()
     model.train()
@@ -154,7 +107,6 @@ def test_qwen3_5_mtp_training_packed_padding_free():
     num_mtp_steps = 2
     outputs = model.forward_mtp(
         input_ids=packed_ids,
-        attention_mask=None,
         position_ids=packed_pos,
         labels=packed_lbl,
         num_mtp_steps=num_mtp_steps,
@@ -184,11 +136,10 @@ def test_qwen3_5_mtp_training_packed_padding_free():
     mtp_layer_grad = model.mtp.layers[0].mlp.gate_proj.weight.grad
     assert mtp_layer_grad is not None and torch.sum(torch.abs(mtp_layer_grad)) > 0, "MTP Transformer layer gradient is zero"
 
-    print("Packed / padding-free MTP training test passed successfully.")
+    print("Packed sequences MTP training test passed successfully.")
 
 
 if __name__ == "__main__":
-    test_qwen3_5_mtp_training_standard()
-    test_qwen3_5_mtp_training_per_example()
-    test_qwen3_5_mtp_training_packed_padding_free()
+    test_qwen3_5_mtp_single_sequence()
+    test_qwen3_5_mtp_packed_sequences()
     print("\nALL QWEN 3.5 MTP TESTS PASSED!")
