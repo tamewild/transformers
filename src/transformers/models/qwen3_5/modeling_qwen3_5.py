@@ -421,16 +421,27 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         hidden_states: torch.Tensor,
         cache_params: Cache | None = None,
         attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
     ):
         hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
 
         # Set up dimensions for reshapes later
         batch_size, seq_len, _ = hidden_states.shape
 
-        # We have cached `conv_state` / `recurrent_state` to continue from. The two cached modes
-        # (single-token decode and chunk-tokens continuation) share the state read here; they only
-        # diverge in how the conv input is assembled and which kernel consumes the states below,
-        # which we gate locally on `seq_len`.
+        # Detect packed sequences from position_ids resets
+        packed_seq_lengths = None
+        cu_seqlens = None
+        seq_idx = None
+        if position_ids is not None and batch_size == 1:
+            pos_1d = position_ids[0].view(-1) if position_ids.ndim >= 2 else position_ids.view(-1)
+            zero_indices = (pos_1d == 0).nonzero().view(-1)
+            if len(zero_indices) > 1:
+                end_indices = torch.cat([zero_indices[1:], torch.tensor([pos_1d.numel()], device=pos_1d.device)])
+                packed_seq_lengths = (end_indices - zero_indices).tolist()
+                cu_seqlens = torch.cat([zero_indices, torch.tensor([pos_1d.numel()], device=pos_1d.device)])
+                seq_idx = (pos_1d == 0).cumsum(dim=-1) - 1
+
+        # We have cached `conv_state` / `recurrent_state` to continue from.
         use_precomputed_states = cache_params is not None and cache_params.has_previous_state(self.layer_idx)
 
         # getting projected states from cache if it exists
@@ -467,15 +478,23 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 new_conv_state = F.pad(mixed_qkv, (self.conv_kernel_size - mixed_qkv.shape[-1], 0))
                 cache_params.update_conv_state(new_conv_state, self.layer_idx)
             if self.causal_conv1d_fn is not None:
+                conv_seq_idx = seq_idx.unsqueeze(0).to(torch.int32) if seq_idx is not None else None
                 mixed_qkv = self.causal_conv1d_fn(
                     x=mixed_qkv,
                     weight=self.conv1d.weight.squeeze(1),
                     bias=self.conv1d.bias,
                     activation=self.activation,
-                    seq_idx=None,
+                    seq_idx=conv_seq_idx,
                 )
             else:
-                mixed_qkv = F.silu(self.conv1d(mixed_qkv)[:, :, : mixed_qkv.shape[-1]])
+                if packed_seq_lengths is not None:
+                    # Convolve each segment independently to prevent boundary bleed on CPU/PyTorch fallback
+                    segments = torch.split(mixed_qkv, packed_seq_lengths, dim=-1)
+                    mixed_qkv = torch.cat(
+                        [F.silu(self.conv1d(seg)[:, :, : seg.shape[-1]]) for seg in segments], dim=-1
+                    )
+                else:
+                    mixed_qkv = F.silu(self.conv1d(mixed_qkv)[:, :, : mixed_qkv.shape[-1]])
             if use_precomputed_states:
                 mixed_qkv = mixed_qkv[:, :, -seq_len:]
 
@@ -512,7 +531,44 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 output_final_state=cache_params is not None,
                 use_qk_l2norm_in_kernel=True,
             )
-
+        elif (
+            cu_seqlens is not None
+            and getattr(self.chunk_gated_delta_rule, "__name__", "") != "torch_chunk_gated_delta_rule"
+        ):
+            # Fast path on GPU with Flash Linear Attention supporting cu_seqlens
+            core_attn_out, last_recurrent_state = self.chunk_gated_delta_rule(
+                query,
+                key,
+                value,
+                g=g,
+                beta=beta,
+                initial_state=recurrent_state if use_precomputed_states else None,
+                output_final_state=cache_params is not None,
+                cu_seqlens=cu_seqlens.to(torch.int32),
+                use_qk_l2norm_in_kernel=True,
+            )
+        elif packed_seq_lengths is not None:
+            # Segment-wise computation for PyTorch fallback to prevent recurrent state bleed
+            q_segs = torch.split(query, packed_seq_lengths, dim=1)
+            k_segs = torch.split(key, packed_seq_lengths, dim=1)
+            v_segs = torch.split(value, packed_seq_lengths, dim=1)
+            g_segs = torch.split(g, packed_seq_lengths, dim=1)
+            b_segs = torch.split(beta, packed_seq_lengths, dim=1)
+            out_segs = [
+                self.chunk_gated_delta_rule(
+                    q_s,
+                    k_s,
+                    v_s,
+                    g=g_s,
+                    beta=b_s,
+                    initial_state=None,
+                    output_final_state=False,
+                    use_qk_l2norm_in_kernel=True,
+                )[0]
+                for q_s, k_s, v_s, g_s, b_s in zip(q_segs, k_segs, v_segs, g_segs, b_segs)
+            ]
+            core_attn_out = torch.cat(out_segs, dim=1)
+            last_recurrent_state = None
         else:
             core_attn_out, last_recurrent_state = self.chunk_gated_delta_rule(
                 query,
@@ -766,6 +822,7 @@ class Qwen3_5DecoderLayer(GradientCheckpointingLayer):
                 hidden_states=hidden_states,
                 cache_params=past_key_values,
                 attention_mask=attention_mask,
+                position_ids=position_ids,
             )
         elif self.layer_type == "full_attention":
             # Self Attention
