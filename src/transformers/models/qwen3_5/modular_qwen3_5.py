@@ -737,6 +737,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         mm_token_type_ids: torch.IntTensor | None = None,
         num_mtp_steps: int = 1,
         per_example_loss: bool = False,
+        seq_lengths: list[int] | torch.Tensor | None = None,
         **kwargs,
     ) -> Qwen3_5MTPOutput:
         if labels is None:
@@ -764,7 +765,23 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
             )
             inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
 
-        # 1.5 Compute 3D position ids for multimodal support if not provided
+        # 1.5 Detect packed / padding-free sequences
+        is_packed = False
+        packed_seq_lengths = None
+
+        if seq_lengths is not None:
+            packed_seq_lengths = [int(x) for x in seq_lengths]
+            if len(packed_seq_lengths) > 1 or (len(packed_seq_lengths) == 1 and attention_mask is None):
+                is_packed = True
+        elif attention_mask is None and position_ids is not None:
+            pos_1d = position_ids[0].view(-1) if position_ids.ndim >= 2 else position_ids.view(-1)
+            zero_indices = (pos_1d == 0).nonzero().view(-1)
+            if len(zero_indices) > 1:
+                is_packed = True
+                end_indices = torch.cat([zero_indices[1:], torch.tensor([pos_1d.numel()], device=pos_1d.device)])
+                packed_seq_lengths = (end_indices - zero_indices).tolist()
+
+        # 1.6 Compute 3D position ids for multimodal support if not provided
         if position_ids is None:
             position_ids = self.model.compute_3d_position_ids(
                 input_ids=input_ids,
@@ -815,10 +832,32 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         )
 
         if per_example_loss:
-            mask_0 = (shift_labels_0 != -100).to(token_loss_0.dtype)
-            num_valid_0 = mask_0.sum(dim=-1)
-            loss_0 = (token_loss_0.view(shift_labels_0.shape) * mask_0).sum(dim=-1) / num_valid_0.clamp(min=1)
-            loss_0 = loss_0 * (num_valid_0 > 0).to(loss_0.dtype)
+            if is_packed and packed_seq_lengths is not None:
+                per_example_losses_0 = []
+                cur_start = 0
+                for length in packed_seq_lengths:
+                    cur_end = cur_start + length
+                    slice_len = max(0, length - 1)
+                    if slice_len > 0 and cur_start < shift_labels_0_flat.numel():
+                        slice_end = min(cur_start + slice_len, shift_labels_0_flat.numel())
+                        ex_labels = shift_labels_0_flat[cur_start:slice_end]
+                        ex_token_loss = token_loss_0[cur_start:slice_end]
+                        ex_mask = (ex_labels != -100).to(ex_token_loss.dtype)
+                        num_valid = ex_mask.sum()
+                        if num_valid > 0:
+                            ex_loss = (ex_token_loss * ex_mask).sum() / num_valid
+                        else:
+                            ex_loss = torch.tensor(0.0, device=token_loss_0.device, dtype=token_loss_0.dtype)
+                    else:
+                        ex_loss = torch.tensor(0.0, device=token_loss_0.device, dtype=token_loss_0.dtype)
+                    per_example_losses_0.append(ex_loss)
+                    cur_start = cur_end
+                loss_0 = torch.stack(per_example_losses_0)
+            else:
+                mask_0 = (shift_labels_0 != -100).to(token_loss_0.dtype)
+                num_valid_0 = mask_0.sum(dim=-1)
+                loss_0 = (token_loss_0.view(shift_labels_0.shape) * mask_0).sum(dim=-1) / num_valid_0.clamp(min=1)
+                loss_0 = loss_0 * (num_valid_0 > 0).to(loss_0.dtype)
         else:
             loss_0 = token_loss_0
 
@@ -836,79 +875,210 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         mtp_losses = []
 
         for k in range(1, num_mtp_steps + 1):
-            # a. Shift previous hidden states
-            h_curr = h_prev[:, :-1, :].contiguous()
-            # b. Shift ground-truth embeddings
-            e_curr = inputs_embeds[:, k:, :].contiguous()
+            if is_packed and packed_seq_lengths is not None:
+                # Segment-aware MTP step for packed sequences
+                num_examples = len(packed_seq_lengths)
+                h_curr_list = []
+                e_curr_list = []
+                rotary_pos_list = []
+                text_pos_list = []
 
-            # c. Normalize both, concatenate, and pass through MTP fc layer
-            e_norm = self.mtp.pre_fc_norm_embedding(e_curr)
-            h_norm = self.mtp.pre_fc_norm_hidden(h_curr)
-            combined = torch.cat([e_norm, h_norm], dim=-1)
-            hidden_states = self.mtp.fc(combined)
+                cur_h_start = 0
+                cur_e_start = 0
 
-            # d. Safely slice position_ids and attention_mask
-            position_ids_k = position_ids[..., k:]
-            attention_mask_k = attention_mask[:, k:] if attention_mask is not None else None
+                for i, length in enumerate(packed_seq_lengths):
+                    # In h_prev, example i had length (length - (k - 1))
+                    prev_len = max(0, length - (k - 1))
+                    cur_len = max(0, length - k)
 
-            if position_ids_k.ndim == 3 and position_ids_k.shape[0] == 4:
-                text_position_ids_k = position_ids_k[0]
-                rotary_position_ids_k = position_ids_k[1:]
+                    if cur_len > 0:
+                        h_curr_i = h_prev[:, cur_h_start : cur_h_start + cur_len, :]
+                        e_curr_i = inputs_embeds[:, cur_e_start + k : cur_e_start + length, :]
+                        rotary_pos_i = position_ids[1:, :, cur_e_start + k : cur_e_start + length]
+                        text_pos_i = torch.arange(cur_len, device=position_ids.device, dtype=torch.long).unsqueeze(0)
+
+                        h_curr_list.append(h_curr_i)
+                        e_curr_list.append(e_curr_i)
+                        rotary_pos_list.append(rotary_pos_i)
+                        text_pos_list.append(text_pos_i)
+
+                    cur_h_start += prev_len
+                    cur_e_start += length
+
+                if not h_curr_list:
+                    break
+
+                h_curr = torch.cat(h_curr_list, dim=1)
+                e_curr = torch.cat(e_curr_list, dim=1)
+                rotary_position_ids_k = torch.cat(rotary_pos_list, dim=-1)
+                text_position_ids_k = torch.cat(text_pos_list, dim=1)
+
+                e_norm = self.mtp.pre_fc_norm_embedding(e_curr)
+                h_norm = self.mtp.pre_fc_norm_hidden(h_curr)
+                combined = torch.cat([e_norm, h_norm], dim=-1)
+                hidden_states = self.mtp.fc(combined)
+
+                causal_mask_k = create_causal_mask(
+                    config=self.config.text_config,
+                    inputs_embeds=hidden_states,
+                    attention_mask=None,
+                    past_key_values=None,
+                    position_ids=text_position_ids_k,
+                )
+
+                position_embeddings_k = self.model.language_model.rotary_emb(hidden_states, rotary_position_ids_k)
+
+                hidden_states = self.mtp.layers[0](
+                    hidden_states,
+                    position_embeddings=position_embeddings_k,
+                    attention_mask=causal_mask_k,
+                    position_ids=text_position_ids_k,
+                )
+
+                hidden_states = self.mtp.norm(hidden_states)
+
+                # Compute loss_k for packed sequence
+                h_pred_list = []
+                y_target_list = []
+                cur_m_start = 0
+                cur_e_start = 0
+
+                for length in packed_seq_lengths:
+                    cur_len = max(0, length - k)
+                    pred_len = max(0, length - k - 1)
+                    if pred_len > 0:
+                        h_pred_i = hidden_states[:, cur_m_start : cur_m_start + pred_len, :]
+                        y_target_i = labels[:, cur_e_start + k + 1 : cur_e_start + length]
+                        h_pred_list.append(h_pred_i)
+                        y_target_list.append(y_target_i)
+                    cur_m_start += cur_len
+                    cur_e_start += length
+
+                if h_pred_list:
+                    h_pred = torch.cat(h_pred_list, dim=1)
+                    y_target = torch.cat(y_target_list, dim=1)
+
+                    shift_hidden_k_flat = h_pred.view(-1, self.config.text_config.hidden_size)
+                    shift_labels_k_flat = y_target.view(-1)
+
+                    token_loss_k = linear_cross_entropy(
+                        shift_hidden_k_flat,
+                        self.lm_head.weight,
+                        shift_labels_k_flat,
+                        ignore_index=-100,
+                        reduction=reduction,
+                        impl=cce_impl,
+                    )
+
+                    if per_example_loss:
+                        per_example_losses_k = []
+                        cur_p = 0
+                        for length in packed_seq_lengths:
+                            pred_len = max(0, length - k - 1)
+                            if pred_len > 0 and cur_p < shift_labels_k_flat.numel():
+                                ex_lbl = shift_labels_k_flat[cur_p : cur_p + pred_len]
+                                ex_loss_tok = token_loss_k[cur_p : cur_p + pred_len]
+                                ex_m = (ex_lbl != -100).to(ex_loss_tok.dtype)
+                                num_v = ex_m.sum()
+                                if num_v > 0:
+                                    ex_l = (ex_loss_tok * ex_m).sum() / num_v
+                                else:
+                                    ex_l = torch.tensor(0.0, device=token_loss_k.device, dtype=token_loss_k.dtype)
+                            else:
+                                ex_l = torch.tensor(0.0, device=token_loss_k.device, dtype=token_loss_k.dtype)
+                            per_example_losses_k.append(ex_l)
+                            cur_p += pred_len
+                        loss_k = torch.stack(per_example_losses_k)
+                    else:
+                        loss_k = token_loss_k
+                else:
+                    loss_k = (
+                        torch.zeros(num_examples, device=base_hidden.device, dtype=base_hidden.dtype)
+                        if per_example_loss
+                        else torch.tensor(0.0, device=base_hidden.device, dtype=base_hidden.dtype)
+                    )
+
+                mtp_losses.append(loss_k)
+                h_prev = hidden_states
+
             else:
-                text_position_ids_k = None
-                rotary_position_ids_k = position_ids_k
+                # Standard dense batched MTP step
+                # a. Shift previous hidden states
+                h_curr = h_prev[:, :-1, :].contiguous()
+                # b. Shift ground-truth embeddings
+                e_curr = inputs_embeds[:, k:, :].contiguous()
 
-            # Create causal mask for the current MTP step length (S - k)
-            causal_mask_k = create_causal_mask(
-                config=self.config.text_config,
-                inputs_embeds=hidden_states,
-                attention_mask=attention_mask_k,
-                past_key_values=None,
-                position_ids=text_position_ids_k,
-            )
+                # c. Normalize both, concatenate, and pass through MTP fc layer
+                e_norm = self.mtp.pre_fc_norm_embedding(e_curr)
+                h_norm = self.mtp.pre_fc_norm_hidden(h_curr)
+                combined = torch.cat([e_norm, h_norm], dim=-1)
+                hidden_states = self.mtp.fc(combined)
 
-            # e. Compute position embeddings, run through decoder layer and final norm
-            position_embeddings_k = self.model.language_model.rotary_emb(hidden_states, rotary_position_ids_k)
+                # d. Safely slice position_ids and attention_mask
+                position_ids_k = position_ids[..., k:]
+                attention_mask_k = attention_mask[:, k:] if attention_mask is not None else None
 
-            hidden_states = self.mtp.layers[0](
-                hidden_states,
-                position_embeddings=position_embeddings_k,
-                attention_mask=causal_mask_k,
-                position_ids=text_position_ids_k,
-            )
+                if position_ids_k.ndim == 3 and position_ids_k.shape[0] == 4:
+                    text_position_ids_k = position_ids_k[0]
+                    rotary_position_ids_k = position_ids_k[1:]
+                else:
+                    text_position_ids_k = None
+                    rotary_position_ids_k = position_ids_k
 
-            hidden_states = self.mtp.norm(hidden_states)
+                # Create causal mask for the current MTP step length (S - k)
+                causal_mask_k = create_causal_mask(
+                    config=self.config.text_config,
+                    inputs_embeds=hidden_states,
+                    attention_mask=attention_mask_k,
+                    past_key_values=None,
+                    position_ids=text_position_ids_k,
+                )
 
-            # f. Compute loss_k
-            shift_hidden_k = hidden_states[:, :-1, :].contiguous()
-            shift_labels_k = labels[:, k + 1 :].contiguous()
+                # e. Compute position embeddings, run through decoder layer and final norm
+                position_embeddings_k = self.model.language_model.rotary_emb(hidden_states, rotary_position_ids_k)
 
-            shift_hidden_k_flat = shift_hidden_k.view(-1, self.config.text_config.hidden_size)
-            shift_labels_k_flat = shift_labels_k.view(-1)
+                hidden_states = self.mtp.layers[0](
+                    hidden_states,
+                    position_embeddings=position_embeddings_k,
+                    attention_mask=causal_mask_k,
+                    position_ids=text_position_ids_k,
+                )
 
-            token_loss_k = linear_cross_entropy(
-                shift_hidden_k_flat,
-                self.lm_head.weight,
-                shift_labels_k_flat,
-                ignore_index=-100,
-                reduction=reduction,
-                impl=cce_impl,
-            )
+                hidden_states = self.mtp.norm(hidden_states)
 
-            if per_example_loss:
-                mask_k = (shift_labels_k != -100).to(token_loss_k.dtype)
-                num_valid_k = mask_k.sum(dim=-1)
-                loss_k = (token_loss_k.view(shift_labels_k.shape) * mask_k).sum(dim=-1) / num_valid_k.clamp(min=1)
-                loss_k = loss_k * (num_valid_k > 0).to(loss_k.dtype)
-            else:
-                loss_k = token_loss_k
-            mtp_losses.append(loss_k)
+                # f. Compute loss_k
+                shift_hidden_k = hidden_states[:, :-1, :].contiguous()
+                shift_labels_k = labels[:, k + 1 :].contiguous()
 
-            # g. Update h_prev for the next loop
-            h_prev = hidden_states
+                shift_hidden_k_flat = shift_hidden_k.view(-1, self.config.text_config.hidden_size)
+                shift_labels_k_flat = shift_labels_k.view(-1)
+
+                token_loss_k = linear_cross_entropy(
+                    shift_hidden_k_flat,
+                    self.lm_head.weight,
+                    shift_labels_k_flat,
+                    ignore_index=-100,
+                    reduction=reduction,
+                    impl=cce_impl,
+                )
+
+                if per_example_loss:
+                    mask_k = (shift_labels_k != -100).to(token_loss_k.dtype)
+                    num_valid_k = mask_k.sum(dim=-1)
+                    loss_k = (token_loss_k.view(shift_labels_k.shape) * mask_k).sum(dim=-1) / num_valid_k.clamp(min=1)
+                    loss_k = loss_k * (num_valid_k > 0).to(loss_k.dtype)
+                else:
+                    loss_k = token_loss_k
+                mtp_losses.append(loss_k)
+
+                # g. Update h_prev for the next loop
+                h_prev = hidden_states
 
         # 6. Compute total loss as average of loss_0 and all mtp_losses
-        total_loss = (loss_0 + sum(mtp_losses)) / (1 + len(mtp_losses))
+        if mtp_losses:
+            total_loss = (loss_0 + sum(mtp_losses)) / (1 + len(mtp_losses))
+        else:
+            total_loss = loss_0
 
         return Qwen3_5MTPOutput(
             loss=total_loss,
